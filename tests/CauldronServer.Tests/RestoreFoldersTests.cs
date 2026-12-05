@@ -266,4 +266,184 @@ public sealed class RestoreFoldersTests : IDisposable
         s.OutsideUntouched();
         Assert.True(RestoreFolders.IsLink(link));
     }
+
+    // ---- 2026-11-26 (Security): a link inside the saves a restore would replace stops the restore before it writes ----
+
+    private static void AssertOneAlarmRow(RestoreTestServer s, string name, string step)
+    {
+        var rows = s.Service.Database.RecentAudit(50).Where(r => r.Action == SaveOrchestratorService.LinkRefusedAction).ToList();
+        var row = Assert.Single(rows);
+        Assert.Equal(name, row.Target);
+        Assert.Contains($"\"step\":\"{step}\"", row.DetailJson);
+    }
+
+    private static void AssertNoAlarmRow(RestoreTestServer s) =>
+        Assert.DoesNotContain(s.Service.Database.RecentAudit(50), r => r.Action == SaveOrchestratorService.LinkRefusedAction);
+
+    // The live saves as they were: the live world, no restore folder beside them.
+    private static void AssertLiveSavesAsTheyWere(RestoreTestServer s)
+    {
+        Assert.Equal("live world", s.LiveText());
+        Assert.Empty(Directory.GetDirectories(s.SavedDir, "SaveGames.incoming-*"));
+        Assert.Empty(Directory.GetDirectories(s.SavedDir, "SaveGames.old-*"));
+    }
+
+    [Theory]
+    [InlineData("linked")]
+    [InlineData("savegame_0/linked")]
+    [InlineData("savegame_0/Backups/linked")]
+    public async Task A_junction_inside_the_replaced_saves_stops_the_restore_before_the_game_is_stopped(string at)
+    {
+        var s = Server();
+        var link = Path.Combine(s.Tree, at.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+        s.MakeFolderLink(link, s.Outside); // a junction on Windows, a symbolic link elsewhere
+
+        Assert.False(await s.Restore(s.Zip("w.zip", withWorld: true)));
+
+        Assert.Equal(0, s.Coordinator.KillRequests);
+        s.LiveWorldUntouched();
+        s.OutsideUntouched();
+        Assert.True(RestoreFolders.IsLink(link), "the link is still where it was: not removed, not followed");
+        AssertOneAlarmRow(s, "linked", "before-stop");
+    }
+
+    [Fact]
+    public async Task A_folder_symbolic_link_inside_the_replaced_saves_stops_the_restore_before_the_game_is_stopped()
+    {
+        var s = Server();
+        var link = Path.Combine(s.Tree, "savegame_0", "linked-folder");
+        if (!s.MakeSymbolicLink(link, s.Outside, folder: true)) return;
+
+        Assert.False(await s.Restore(s.Zip("w.zip", withWorld: true)));
+
+        Assert.Equal(0, s.Coordinator.KillRequests);
+        s.LiveWorldUntouched();
+        s.OutsideUntouched();
+        Assert.True(RestoreFolders.IsLink(link));
+        AssertOneAlarmRow(s, "linked-folder", "before-stop");
+    }
+
+    [Fact]
+    public async Task A_file_link_inside_the_replaced_saves_stops_the_restore_before_the_game_is_stopped()
+    {
+        var s = Server();
+        var link = Path.Combine(s.Tree, "savegame_0", "Slot.sav");
+        if (!s.MakeSymbolicLink(link, Path.Combine(s.Outside, "outside.txt"), folder: false)) return;
+
+        Assert.False(await s.Restore(s.Zip("w.zip", withWorld: true)));
+
+        Assert.Equal(0, s.Coordinator.KillRequests);
+        s.LiveWorldUntouched();
+        s.OutsideUntouched();
+        Assert.True(RestoreFolders.IsLink(link));
+        AssertOneAlarmRow(s, "Slot.sav", "before-stop");
+    }
+
+    [Theory]
+    [InlineData("make-staging")]
+    [InlineData("move-live-aside")]
+    public async Task A_link_that_appears_in_the_saves_after_the_stop_stops_the_restore_before_it_writes_to_them(string step)
+    {
+        var s = Server();
+        var link = Path.Combine(s.Tree, "savegame_0", "linked");
+        s.Service.TestBeforeMove = at => { if (at == step) s.MakeFolderLink(link, s.Outside); };
+
+        Assert.False(await s.Restore(s.Zip("w.zip", withWorld: true)));
+
+        Assert.Equal(1, s.Coordinator.KillRequests);
+        AssertLiveSavesAsTheyWere(s);
+        s.OutsideUntouched();
+        Assert.True(RestoreFolders.IsLink(link));
+        AssertOneAlarmRow(s, "linked", step);
+    }
+
+    [Theory]
+    [InlineData("keep-backups")]
+    [InlineData("delete-old")]
+    public async Task A_link_that_appears_in_the_replaced_saves_after_the_swap_keeps_them_whole_and_raises_the_alarm(string step)
+    {
+        var s = Server();
+        string? link = null;
+        s.Service.TestBeforeMove = at =>
+        {
+            if (at != step) return;
+            var old = Directory.GetDirectories(s.SavedDir, "SaveGames.old-*").Single();
+            link = Path.Combine(old, "savegame_0", "linked");
+            s.MakeFolderLink(link, s.Outside);
+        };
+
+        Assert.True(await s.Restore(s.Zip("w.zip", withWorld: true)));
+
+        Assert.Equal("restored world", s.RestoredText());
+        s.OutsideUntouched();
+        var kept = Assert.Single(Directory.GetDirectories(s.SavedDir, "SaveGames.old-*"));
+        Assert.Equal("live world", File.ReadAllText(Path.Combine(kept, RestoreTestServer.LiveFile)));
+        Assert.NotNull(link);
+        Assert.True(RestoreFolders.IsLink(link!), "the link is still where it was: not removed, not followed");
+        AssertOneAlarmRow(s, "linked", step);
+    }
+
+    [Fact]
+    public async Task Saves_with_no_link_restore_as_before_and_raise_no_alarm()
+    {
+        var s = Server();
+
+        Assert.True(await s.Restore(s.Zip("w.zip", withWorld: true)));
+
+        Assert.Equal("restored world", s.RestoredText());
+        Assert.Empty(Directory.GetDirectories(s.SavedDir, "SaveGames.old-*"));
+        AssertNoAlarmRow(s);
+    }
+
+    [Fact]
+    public void The_walk_finds_a_link_at_any_depth_and_never_follows_one()
+    {
+        var s = Server(liveWorld: false);
+        var deep = Path.Combine(s.Tree, "a", "b", "c");
+        Directory.CreateDirectory(deep);
+        File.WriteAllText(Path.Combine(deep, "x.sav"), "x");
+        Assert.Null(RestoreFolders.FirstLinkInside(s.Tree));
+        Assert.Null(RestoreFolders.FirstLinkInside(Path.Combine(s.Root, "missing")));
+
+        var link = Path.Combine(deep, "linked");
+        s.MakeFolderLink(link, s.Outside);
+        Assert.Equal(Path.GetFullPath(link), RestoreFolders.FirstLinkInside(s.Tree));
+
+        var top = Path.Combine(s.Root, "top-link");
+        s.MakeFolderLink(top, s.Tree);
+        Assert.Equal(Path.GetFullPath(top), RestoreFolders.FirstLinkInside(top));
+    }
+
+    [Fact]
+    public void A_tree_deeper_than_the_walk_goes_answers_its_deepest_folder()
+    {
+        var s = Server(liveWorld: false);
+        var at = s.Tree;
+        for (var i = 0; i < RestoreFolders.LinkWalkMaxDepth; i++) at = Path.Combine(at, "d");
+        Directory.CreateDirectory(at);
+        Assert.Null(RestoreFolders.FirstLinkInside(s.Tree));
+
+        var deeper = Path.Combine(at, "d");
+        Directory.CreateDirectory(deeper);
+        Assert.Equal(Path.GetFullPath(deeper), RestoreFolders.FirstLinkInside(s.Tree));
+    }
+
+    [Theory]
+    [InlineData(@"C:\servers\1001\Saved\SaveGames\savegame_0\linked", "linked")]
+    [InlineData("/srv/a/Slot.sav", "Slot.sav")]
+    [InlineData("/srv/a/we<i>rd&name", "we_i_rd_name")]
+    [InlineData("/srv/a/", "a")]
+    [InlineData("", "(none)")]
+    public void The_alarm_row_names_only_the_links_own_name(string path, string expected)
+    {
+        if (!OperatingSystem.IsWindows() && path.Contains('\\')) path = path.Replace('\\', '/');
+        Assert.Equal(expected, SaveOrchestratorService.AlarmName(path));
+    }
+
+    [Fact]
+    public void A_long_link_name_is_cut_to_80_characters_in_the_alarm_row()
+    {
+        Assert.Equal(new string('n', 80), SaveOrchestratorService.AlarmName(Path.Combine("x", new string('n', 120))));
+    }
 }

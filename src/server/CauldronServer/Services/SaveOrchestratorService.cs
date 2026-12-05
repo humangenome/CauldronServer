@@ -84,6 +84,7 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
     {
         _log.LogInformation("Save orchestrator ready; db={Path}, save_dir={Dir}, snapshots_enabled={Enabled}",
             _dbPath, _opts.SaveDir, _opts.SnapshotsEnabled);
+        _foundBackupsListing = Task.Run(() => ListBackupsFoundOnDiskAsync(DateTime.UtcNow));
         TryNormalizeSaveSlots();
         if (_opts.SnapshotsEnabled)
         {
@@ -193,7 +194,7 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
             if (now - _lastAutoSnapshotUtc < AutoSnapshotDebounce) return;
             // Wait briefly for Witchspire to finish its write
             await Task.Delay(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
-            var rec = await SnapshotAsync(requestedBy: "auto:filewatcher", CancellationToken.None).ConfigureAwait(false);
+            var rec = await SnapshotAsync(requestedBy: AutomaticRequester, CancellationToken.None).ConfigureAwait(false);
             if (rec is not null)
             {
                 _lastAutoSnapshotUtc = now;
@@ -215,9 +216,11 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
     /// Invoked from RCON ("save snapshot"), the FileSystemWatcher when Witchspire auto-saves,
     /// or a scheduled timer.
     /// </summary>
-    public async Task<SnapshotRecord?> SnapshotAsync(string requestedBy, CancellationToken ct = default)
+    public async Task<SnapshotRecord?> SnapshotAsync(string requestedBy, CancellationToken ct = default, Action? noRoom = null)
     {
-        var snapshotId = $"snap-{DateTimeOffset.UtcNow:yyyyMMddTHHmmssZ}-{Guid.NewGuid():N}".Substring(0, 36);
+        // The stamp is the id's first part, set here only: no request can choose it.
+        var kind = requestedBy == AutomaticRequester ? AutomaticIdPrefix : "snap-";
+        var snapshotId = $"{kind}{DateTimeOffset.UtcNow:yyyyMMddTHHmmssZ}-{Guid.NewGuid():N}".Substring(0, 36);
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
         try
@@ -242,6 +245,13 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
             if (!Directory.Exists(sourceDir))
             {
                 _log.LogWarning("Save source dir not found: {Dir}", sourceDir);
+                return null;
+            }
+
+            if (!HasRoomForLiveSaves(sourceDir))
+            {
+                _log.LogWarning("Snapshot {Id} failed", snapshotId);
+                noRoom?.Invoke();
                 return null;
             }
 
@@ -278,11 +288,110 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
         }
     }
 
+    /// <summary>What an owner is told, word for word, when a backup is refused for room.</summary>
+    internal const string BackupNoRoomWords = "Your other backups are safe. This one wasn't saved because the server's drive is almost full. Free up space, or ask your host.";
+
+    /// <summary>What an owner is told, word for word, when a restore, upload or world copy is refused for room.</summary>
+    internal const string RestoreNoRoomWords = "Your world is safe. It wasn't replaced because the server's drive is too full to back it up first. Free up space, or ask your host.";
+
     /// <summary>
-    /// Remove the snapshots past the room they may take, oldest first (<see cref="SnapshotBudget"/>: the newest
-    /// <c>MaxSnapshotsKept</c> within <c>MaxSnapshotBytes</c>, and 30 days). Runs after every snapshot, the
-    /// pre-restore copy included, and after every upload. The newest snapshot and one a restore is reading stay.
-    /// A zip is removed only when it sits directly in <c>SaveDir</c>, and its row goes with it.
+    /// False when writing this many bytes would leave less than <c>RestoreFreeSpaceFloorBytes</c> free on the
+    /// drive backups are kept on, the floor a restore's unpack keeps too. Nothing is removed to make room. An
+    /// unreadable drive and a floor of 0 refuse nothing, as in that check.
+    /// </summary>
+    internal bool HasRoomForBackup(long bytes)
+    {
+        var floor = _opts.RestoreFreeSpaceFloorBytes;
+        return floor <= 0 || FreeSpaceProbe(_opts.SaveDir) is not long free || free - bytes >= floor;
+    }
+
+    // The most a backup of the live saves can take: its files' own sizes, before packing.
+    private bool HasRoomForLiveSaves(string sourceDir)
+    {
+        if (_opts.RestoreFreeSpaceFloorBytes <= 0) return true;
+        var files = EnumerateSnapshotFiles(sourceDir, new List<string>(), out _, FolderRule(_opts.GameUserDir));
+        return HasRoomForBackup(files.Sum(file => new FileInfo(file).Length));
+    }
+
+    private bool NoRoomForPreRestoreCopy()
+    {
+        var liveSaves = Path.Combine(_opts.GameUserDir, "Saved", "SaveGames");
+        try
+        {
+            return Directory.Exists(liveSaves) && !HasRoomForLiveSaves(liveSaves);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A save folder the walk refuses or can't read is answered by the copy below, as before.
+            return false;
+        }
+    }
+
+    private Task? _foundBackupsListing;
+
+    // At a start, a backup zip in SaveDir that the list doesn't have (a server moved to another machine, a list
+    // that was lost, a zip put there by hand) is listed as one of unknown kind: its id never reads as automatic, so
+    // it is never removed. Only plain files are taken, and only ones older than this start.
+    private async Task ListBackupsFoundOnDiskAsync(DateTime startedUtc)
+    {
+        try
+        {
+            var folder = new DirectoryInfo(_opts.SaveDir);
+            if (!folder.Exists) return;
+            var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            var rows = _db.ListSnapshots(int.MaxValue);
+            var paths = rows.Select(r => Path.GetFullPath(r.FilePath)).ToHashSet(comparer);
+            var ids = rows.Select(r => r.SnapshotId).ToHashSet(StringComparer.Ordinal);
+            foreach (var file in folder.EnumerateFiles("*.zip"))
+            {
+                if (!string.Equals(file.Extension, ".zip", StringComparison.OrdinalIgnoreCase)) continue;
+                if ((file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                if (file.LastWriteTimeUtc >= startedUtc || paths.Contains(file.FullName)) continue;
+                var nameHash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(file.FullName));
+                var id = ("found-" + Convert.ToHexString(nameHash).ToLowerInvariant()).Substring(0, 36);
+                if (!ids.Add(id)) continue;
+                try
+                {
+                    var hash = await Sha256OfAsync(file.FullName, CancellationToken.None).ConfigureAwait(false);
+                    // 100 years: an older build expires every row by this field, and would take the owner's file with it.
+                    _db.RecordSnapshot(new SnapshotRecord(id, new DateTimeOffset(file.LastWriteTimeUtc).ToUnixTimeSeconds(),
+                        file.FullName, file.Length, hash, 36_500));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // In use or unreadable: it stays where it is and is tried again at the next start.
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Listing only. It must never stop a start, and it changes no file.
+        }
+    }
+
+    private const string AutomaticRequester = "auto:filewatcher";
+    private const string AutomaticIdPrefix = "auto-";
+
+    // Only a backup stamped as automatic when it was taken may be removed. One asked for, an upload, a copy taken
+    // before a restore, and any whose kind cannot be told (every one stored before the stamp) is never removed and
+    // takes none of the automatic ones' room: it may be the only copy of that world, and a removal has no undo.
+    private static bool IsAutomatic(SnapshotRecord s) =>
+        s.SnapshotId.StartsWith(AutomaticIdPrefix, StringComparison.Ordinal) &&
+        string.Equals(Path.GetFileName(s.FilePath), s.SnapshotId + ".zip", StringComparison.Ordinal);
+
+    // MaxSnapshotBytes, or a tenth of the drive's free space when that is less. 0 turns the room off.
+    private long AutomaticRoomBytes()
+    {
+        var room = _opts.MaxSnapshotBytes;
+        if (room <= 0) return 0;
+        return FreeSpaceProbe(_opts.SaveDir) is long free ? Math.Max(1, Math.Min(room, free / 10)) : room;
+    }
+
+    /// <summary>
+    /// Remove automatic backups past their room, oldest first (<see cref="SnapshotBudget"/>), and those past 30
+    /// days. Runs after every snapshot and upload. No other backup is removed or counted. The newest automatic one
+    /// and one a restore is reading stay. A zip is removed only when it sits directly in <c>SaveDir</c>, and its
+    /// row goes with it.
     /// </summary>
     internal void RotateOldSnapshots()
     {
@@ -291,10 +400,11 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
             string? reading;
             lock (_restoreSourceGate) reading = _restoreSource;
             var items = _db.ListSnapshots(int.MaxValue)
+                .Where(IsAutomatic)
                 .Select(s => new SnapshotBudget.Item(s.SnapshotId, s.TakenUnix, s.SizeBytes, s.RetentionDays, s.FilePath));
             var keep = reading is null ? Array.Empty<string>() : new[] { reading };
             foreach (var s in SnapshotBudget.ToRemove(items, DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-                         _opts.MaxSnapshotsKept, _opts.MaxSnapshotBytes, keep))
+                         _opts.MaxSnapshotsKept, AutomaticRoomBytes(), keep))
             {
                 // The row stays while its zip does; the next pass tries again.
                 if (!TryRemoveSnapshotFile(s.FilePath)) continue;
@@ -394,10 +504,11 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
     /// <summary>
     /// After a restore swapped SaveGames, move each world's <c>Backups</c> history
     /// from the old tree into the restored one, so a restore never deletes it
-    /// (snapshots no longer carry it). A backup the incoming zip already has wins.
+    /// (snapshots no longer carry it). A backup of the same name in the incoming zip goes into the restored
+    /// world and never deletes the live one: the old tree, with the live one in it, then stays aside.
     /// When the restored tree has no folder for that world, the history goes to
     /// <c>Saved\world-backups-kept\savegame_N-&lt;time&gt;</c> instead. Returns false
-    /// if anything could not be moved; the caller then keeps the old tree.
+    /// if anything stays behind in the old tree; the caller then keeps it.
     /// </summary>
     internal static bool KeepGameBackups(string oldSaveGamesDir, string newSaveGamesDir, ILogger log)
     {
@@ -473,7 +584,12 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
                         continue;
                     }
                     var target = Path.Combine(newBackups, Path.GetFileName(entry));
-                    if (File.Exists(target) || Directory.Exists(target)) continue;
+                    if (File.Exists(target) || Directory.Exists(target))
+                    {
+                        // No snapshot holds the game's backups, so this is the only copy of the live one.
+                        ok = false;
+                        continue;
+                    }
                     if (Directory.Exists(entry)) Directory.Move(entry, target);
                     else File.Move(entry, target);
                 }
@@ -519,13 +635,57 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
     public IReadOnlyList<SnapshotRecord> ListSnapshots(int limit = 50) =>
         _db.ListSnapshots(limit);
 
+    /// <summary>The audit action of the alarm row a link in the replaced saves writes.</summary>
+    internal const string LinkRefusedAction = "security.link_refused";
+
+    /// <summary>
+    /// The alarm row and the staff line for a link found in the saves a restore would replace (Security, 2026-11-26):
+    /// one audit row (<see cref="LinkRefusedAction"/>) that names only the link's own name, and one warning in the
+    /// server's log with its full path, the step and what happened. The owner's reply keeps its words.
+    /// </summary>
+    private void RefuseLinkInReplacedSaves(string link, string requestedBy, string step, string outcome)
+    {
+        var name = AlarmName(link);
+        try
+        {
+            _db.Audit(requestedBy, LinkRefusedAction, target: name,
+                detailJson: System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    what = "restore: a link in the saves it would replace",
+                    step,
+                    name,
+                }),
+                unixSeconds: DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Could not write the alarm row for the link {Name}", name);
+        }
+        _log.LogWarning(
+            "Security alarm > Link refused > Cauldron restore > {Name}: {Path} in the saves this restore would replace is a link or junction ({Step}); {Outcome}",
+            name, link, step, outcome);
+    }
+
+    /// <summary>
+    /// The link's own name for the alarm row, and nothing above it: letters, digits, space and <c>._~()-</c> kept,
+    /// anything else as <c>_</c>, at most 80 characters, <c>(none)</c> when empty.
+    /// </summary>
+    internal static string AlarmName(string path)
+    {
+        var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(path)) ?? "";
+        var clean = System.Text.RegularExpressions.Regex.Replace(name, @"[^A-Za-z0-9 ._~()\-]", "_");
+        if (clean.Length > 80) clean = clean[..80];
+        return clean.Length == 0 ? "(none)" : clean;
+    }
+
     /// <summary>
     /// Restore a previously-taken snapshot by ID. Takes a pre-restore
     /// snapshot first (so the operation is reversible), kills the game, wipes
     /// SaveGames, extracts the target snapshot zip, then releases the gate
     /// so the supervisor relaunches Witchspire with the restored world.
     /// </summary>
-    public async Task<bool> RestoreSnapshotAsync(string snapshotId, string requestedBy, CancellationToken ct = default)
+    public async Task<bool> RestoreSnapshotAsync(string snapshotId, string requestedBy, CancellationToken ct = default,
+        Action? noRoom = null)
     {
         var snap = _db.ListSnapshots(int.MaxValue).FirstOrDefault(s => s.SnapshotId == snapshotId);
         if (snap is null)
@@ -538,7 +698,7 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
             _log.LogWarning("Restore failed: snapshot file missing {Path}", snap.FilePath);
             return false;
         }
-        return await RestoreFromZipPathAsync(snap.FilePath, requestedBy, $"restore:{snapshotId}", ct).ConfigureAwait(false);
+        return await RestoreFromZipPathAsync(snap.FilePath, requestedBy, $"restore:{snapshotId}", ct, noRoom).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -550,7 +710,7 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
     /// releases the supervisor gate.
     /// </summary>
     public async Task<bool> RestoreFromZipPathAsync(
-        string zipPath, string requestedBy, string auditAction, CancellationToken ct = default)
+        string zipPath, string requestedBy, string auditAction, CancellationToken ct = default, Action? noRoom = null)
     {
         if (!File.Exists(zipPath))
         {
@@ -578,8 +738,12 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
             }
             // The directory first (cheap), then one read of the data, writing nothing; the read is bounded
             // by the caps the first check just held the stated sizes to.
-            var why = RestoreZipLimits.CheckBeforeUnpack(probe, RestoreCaps, RestoreFreeBytes())
-                ?? RestoreZipLimits.CheckStatedSizesHold(probe);
+            var why = RestoreZipLimits.CheckBeforeUnpack(probe, RestoreCaps, RestoreFreeBytes());
+            // On a drive that is nearly full the unpack's check answers first. When only room stopped it and the copy
+            // of the live world has no room either, that is the reason the owner is given.
+            if (why is not null && RestoreZipLimits.CheckBeforeUnpack(probe, RestoreCaps, null) is null && NoRoomForPreRestoreCopy())
+                noRoom?.Invoke();
+            why ??= RestoreZipLimits.CheckStatedSizesHold(probe);
             if (why is not null)
             {
                 _log.LogWarning("Restore refused before stopping the game: zip {Path} {Why}", zipPath, why);
@@ -605,10 +769,21 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
             return false;
         }
 
+        // A link anywhere in the saves this restore would replace (Security, 2026-11-26): the restore stops here, before
+        // the game is stopped and before anything is written, with the alarm row and the staff line. It is neither
+        // removed nor left behind while the restore goes on. Until then a link there stayed in the replaced saves, which
+        // were kept, and the restore went on.
+        if (RestoreFolders.FirstLinkInside(saveGamesDir) is string savesLink)
+        {
+            RefuseLinkInReplacedSaves(savesLink, requestedBy, "before-stop",
+                "the restore stopped before stopping the game; nothing was moved, written or deleted");
+            return false;
+        }
+
         lock (_restoreSourceGate) _restoreSource = Path.GetFullPath(zipPath);
         try
         {
-            return await StopAndSwapAsync(zipPath, requestedBy, auditAction, rule, realSaved, saveGamesDir, ct)
+            return await StopAndSwapAsync(zipPath, requestedBy, auditAction, rule, realSaved, saveGamesDir, ct, noRoom)
                 .ConfigureAwait(false);
         }
         finally
@@ -620,15 +795,23 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
     }
 
     private async Task<bool> StopAndSwapAsync(string zipPath, string requestedBy, string auditAction,
-        SecondDriveRule rule, string realSaved, string saveGamesDir, CancellationToken ct)
+        SecondDriveRule rule, string realSaved, string saveGamesDir, CancellationToken ct, Action? noRoom)
     {
+        // No room for the copy taken before the swap: refused while the game still runs.
+        if (NoRoomForPreRestoreCopy())
+        {
+            _log.LogWarning("Restore aborted: pre-restore snapshot failed");
+            noRoom?.Invoke();
+            return false;
+        }
+
         // 1. Stop Witchspire first. Taking a snapshot BEFORE the kill would
         // capture whatever state Witchspire was mid-writing — which on a save
         // tick is half a savegame_0.sav. Kill, wait for exit, then snap.
         _coordinator.KillGame(TimeSpan.FromSeconds(20));
 
         // 2. Snapshot the now-stable state so a bad restore is reversible.
-        var pre = await SnapshotAsync($"pre-restore:{requestedBy}", ct).ConfigureAwait(false);
+        var pre = await SnapshotAsync($"pre-restore:{requestedBy}", ct, noRoom).ConfigureAwait(false);
         if (pre is null)
         {
             _log.LogWarning("Restore aborted: pre-restore snapshot failed");
@@ -649,6 +832,17 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
                 RestoreFolders.CheckBeforeMove(savedDir, rule, realSaved, folders);
             }
 
+            // The saves this restore replaces are walked again right before the first folder is made and right before
+            // they move aside (Security, 2026-11-26): a link that appeared since the walk before the stop stops the
+            // restore there, before anything is written to the saves, with the alarm row and the staff line.
+            void CheckReplacedSaves(string step)
+            {
+                if (RestoreFolders.FirstLinkInside(saveGamesDir) is not string link) return;
+                RefuseLinkInReplacedSaves(link, requestedBy, step,
+                    "the restore stopped before writing to the saves; the live saves are as they were");
+                throw new IOException("The restore stopped before writing to the saves: a link in the saves it would replace");
+            }
+
             var stagingDir = saveGamesDir + ".incoming-" + Guid.NewGuid().ToString("N").Substring(0, 8);
             var prevDir = saveGamesDir + ".old-" + Guid.NewGuid().ToString("N").Substring(0, 8);
 
@@ -658,6 +852,7 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
             try
             {
                 CheckFolders("make-staging", saveGamesDir, stagingDir, prevDir);
+                CheckReplacedSaves("make-staging");
                 Directory.CreateDirectory(realSaved);
                 Directory.CreateDirectory(stagingDir);
                 CheckFolders("unpack", stagingDir);
@@ -669,6 +864,7 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
                 if (Directory.Exists(saveGamesDir))
                 {
                     CheckFolders("move-live-aside", saveGamesDir, prevDir);
+                    CheckReplacedSaves("move-live-aside");
                     Directory.Move(saveGamesDir, prevDir);
                     savesMovedAside = true;
                 }
@@ -682,6 +878,15 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
                     string? keepWhy = null;
                     try { CheckFolders("keep-backups", prevDir, saveGamesDir, Path.Combine(realSaved, "world-backups-kept")); }
                     catch (IOException ex) { keepWhy = ex.Message; }
+                    // A link that appeared in the replaced saves after the walks above (Security, 2026-11-26): the new
+                    // world is already in place, so nothing is moved out of the replaced saves and nothing in them is
+                    // deleted; they are kept whole, with the alarm row and the staff line.
+                    if (keepWhy is null && RestoreFolders.FirstLinkInside(prevDir) is string lateLink)
+                    {
+                        RefuseLinkInReplacedSaves(lateLink, requestedBy, "keep-backups",
+                            "the restored world is in place; the replaced saves are kept whole beside it and nothing was moved out of them or deleted");
+                        keepWhy = "a link in the replaced saves";
+                    }
                     if (keepWhy is not null)
                         _log.LogWarning("The game's backups stay in the replaced saves at {Prev}: {Why}", prevDir, keepWhy);
                     else if (KeepGameBackups(prevDir, saveGamesDir, _log))
@@ -689,7 +894,11 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
                         try
                         {
                             CheckFolders("delete-old", prevDir);
-                            RestoreFolders.DeleteTree(prevDir);
+                            if (RestoreFolders.FirstLinkInside(prevDir) is string lastLink)
+                                RefuseLinkInReplacedSaves(lastLink, requestedBy, "delete-old",
+                                    "the restored world is in place; the replaced saves are kept whole beside it and nothing in them was deleted");
+                            else
+                                RestoreFolders.DeleteTree(prevDir);
                         }
                         catch (Exception ex)
                         {

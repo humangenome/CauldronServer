@@ -124,6 +124,45 @@ internal static class RestoreFolders
     }
 
     /// <summary>
+    /// The deepest folders the walk in <see cref="FirstLinkInside"/> goes into; a tree deeper than this answers its
+    /// deepest folder, so the caller refuses there too.
+    /// </summary>
+    internal const int LinkWalkMaxDepth = 64;
+
+    /// <summary>
+    /// The first link (a symbolic link to a file or folder, a junction, or any other reparse point) anywhere inside
+    /// <paramref name="folder"/>, or null when there is none or the folder does not exist. The folder itself being a
+    /// link answers itself. Never follows a link. A folder that cannot be listed, and one more than
+    /// <see cref="LinkWalkMaxDepth"/> folders down, answer themselves, so the caller refuses there too.
+    /// </summary>
+    internal static string? FirstLinkInside(string folder)
+    {
+        var top = new DirectoryInfo(Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)));
+        if (!Exists(top)) return null;
+        if (IsLink(top)) return top.FullName;
+        var stack = new Stack<(DirectoryInfo Dir, int Depth)>();
+        stack.Push((top, 0));
+        while (stack.Count > 0)
+        {
+            var (dir, depth) = stack.Pop();
+            if (depth > LinkWalkMaxDepth) return dir.FullName;
+            try
+            {
+                foreach (var entry in dir.EnumerateFileSystemInfos("*", OneFolder))
+                {
+                    if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) return entry.FullName;
+                    if (entry is DirectoryInfo sub) stack.Push((sub, depth + 1));
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                return dir.FullName;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
     /// Delete a folder a restore made or moved aside, never going through a link inside it: every link in it is
     /// removed first, by itself (the link only, never what it points to), then the rest. Windows' own recursive
     /// delete stops with an error at a junction, which would leave the folder behind. A folder that is itself a

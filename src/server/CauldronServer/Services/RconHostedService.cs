@@ -99,7 +99,9 @@ public sealed class RconHostedService : IHostedService
             // (writes to temp then renames). The FileSystemWatcher in
             // SaveOrchestratorService handles auto-snapshots; this RCON path is
             // for admin-triggered.
-            var rec = await _saves.SnapshotAsync("rcon").ConfigureAwait(false);
+            var noRoom = false;
+            var rec = await _saves.SnapshotAsync("rcon", noRoom: () => noRoom = true).ConfigureAwait(false);
+            if (noRoom) return SaveOrchestratorService.BackupNoRoomWords;
             return rec is null
                 ? "Couldn't make a backup. Check the server log in the logs folder beside CauldronServer.exe. The save folder may be missing."
                 : $"Backup saved: {rec.SnapshotId} ({rec.SizeBytes} bytes, sha={rec.Sha256Hex[..16]})";

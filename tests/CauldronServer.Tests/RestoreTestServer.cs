@@ -140,6 +140,25 @@ internal sealed class RestoreTestServer : IDisposable
         Assert.True(Directory.Exists(link), "could not make a folder link for the test");
     }
 
+    /// <summary>
+    /// A symbolic link to a folder or a file, removed at the end like the others. False when this Windows account
+    /// may not make one (a symbolic link needs a right a junction does not); the test then has nothing to check.
+    /// </summary>
+    internal bool MakeSymbolicLink(string link, string target, bool folder)
+    {
+        try
+        {
+            if (folder) Directory.CreateSymbolicLink(link, target);
+            else File.CreateSymbolicLink(link, target);
+        }
+        catch (Exception e) when (OperatingSystem.IsWindows() && (e is UnauthorizedAccessException || e is IOException))
+        {
+            return false;
+        }
+        _links.Add(link);
+        return true;
+    }
+
     internal static void RemoveLink(string link)
     {
         try

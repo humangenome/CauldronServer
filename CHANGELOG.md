@@ -3,7 +3,7 @@
 All notable changes to CauldronServer are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
-## [0.1.29] - Unreleased
+## [0.1.30] - 2026-12-05
 
 ### Changed
 - Only automatic backups are removed to make room. They now share up to 512 MB, or less on a nearly full drive, with no limit on how many. Backups you make or upload never count toward it. A new backup is refused if it would leave less than 2 GB free on the drive.

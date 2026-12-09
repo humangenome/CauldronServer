@@ -8,7 +8,8 @@ namespace CauldronServer.Tests;
 
 /// <summary>
 /// An entry in an incoming zip's Backups never deletes the live one of the same name: the incoming one goes into the
-/// restored world and the replaced save tree, with the live one in it, stays aside.
+/// restored world and the replaced save tree, with the live one in it, stays aside. Since 2026-11-28 (Security, due
+/// 11/27) the replaced save tree stays aside after every restore, so each restore leaves one.
 /// </summary>
 public sealed class RestoreKeepsLiveBackupsTests : IDisposable
 {
@@ -103,6 +104,7 @@ public sealed class RestoreKeepsLiveBackupsTests : IDisposable
         await Restore("first", "same/Actors.sav");
         await Restore("second", "same/Actors.sav");
 
+        // one replaced tree per restore, each kept whole
         Assert.Equal(2, Aside().Length);
         var kept = EveryText();
         Assert.Contains("live backup", kept);
@@ -111,13 +113,19 @@ public sealed class RestoreKeepsLiveBackupsTests : IDisposable
     }
 
     [Fact]
-    public async Task With_no_same_name_the_replaced_tree_still_goes()
+    public async Task With_no_same_name_the_replaced_tree_is_kept_whole_too()
     {
         Live("live/Actors.sav", "live backup");
 
         await Restore("incoming", "new/Actors.sav");
 
-        Assert.Empty(Aside());
+        // the live backups still move into the restored world, and the replaced world stays aside, never deleted
+        var old = Assert.Single(Aside());
+        Assert.Equal("live world", File.ReadAllText(Path.Combine(old, "savegame_0", "Actors.sav")));
+        // the live backups moved out entry by entry into the restored world's Backups: what stays in the kept tree is empty
+        var oldBackups = Path.Combine(old, "savegame_0", "Backups");
+        Assert.False(Directory.Exists(oldBackups) && Directory.EnumerateFileSystemEntries(oldBackups).Any());
         Assert.Equal("live backup", File.ReadAllText(Path.Combine(World, "Backups", "live", "Actors.sav")));
+        Assert.Matches(@"^SaveGames\.old-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}$", Path.GetFileName(old));
     }
 }

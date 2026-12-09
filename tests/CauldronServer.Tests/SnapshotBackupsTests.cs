@@ -96,7 +96,10 @@ public sealed class SnapshotBackupsTests : IDisposable
         Assert.Equal("world-v1", File.ReadAllText(Path.Combine(World, "Actors.sav")));
         Assert.Equal("june", File.ReadAllText(Path.Combine(World, "Backups", "2026-06-22_10.46.19", "Actors.sav")));
         Assert.Equal("october", File.ReadAllText(Path.Combine(World, "Backups", "2026-10-15_20.00.00", "Actors.sav")));
-        Assert.Empty(Directory.GetDirectories(Path.Combine(_root, "userdir", "Saved"), "SaveGames.old-*"));
+        // the replaced world is kept whole beside the restored one; its Backups moved into the restored world
+        var old = Assert.Single(Directory.GetDirectories(Path.Combine(_root, "userdir", "Saved"), "SaveGames.old-*"));
+        Assert.Equal("world-v2", File.ReadAllText(Path.Combine(old, "savegame_0", "Actors.sav")));
+        Assert.False(Directory.Exists(Path.Combine(old, "savegame_0", "Backups")));
         Assert.Equal(snapshotsEnabled, svc.AutoSnapshotsOn);
         await svc.StopAsync(CancellationToken.None);
     }

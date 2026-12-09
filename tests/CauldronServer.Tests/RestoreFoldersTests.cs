@@ -360,7 +360,7 @@ public sealed class RestoreFoldersTests : IDisposable
 
     [Theory]
     [InlineData("keep-backups")]
-    [InlineData("delete-old")]
+    [InlineData("keep-old")]
     public async Task A_link_that_appears_in_the_replaced_saves_after_the_swap_keeps_them_whole_and_raises_the_alarm(string step)
     {
         var s = Server();
@@ -392,7 +392,12 @@ public sealed class RestoreFoldersTests : IDisposable
         Assert.True(await s.Restore(s.Zip("w.zip", withWorld: true)));
 
         Assert.Equal("restored world", s.RestoredText());
-        Assert.Empty(Directory.GetDirectories(s.SavedDir, "SaveGames.old-*"));
+        // the replaced saves are kept whole beside the restored ones (Security, due 2026-11-27), never deleted
+        var kept = Assert.Single(Directory.GetDirectories(s.SavedDir, "SaveGames.old-*"));
+        Assert.Equal("live world", File.ReadAllText(Path.Combine(kept, RestoreTestServer.LiveFile)));
+        // the restore's own audit row names the kept folder, so it can be found again from the record
+        var row = Assert.Single(s.Service.Database.RecentAudit(50), r => r.Action == "snapshot.import_restore");
+        Assert.Contains($"\"replaced_saves_kept\":\"{Path.GetFileName(kept)}\"", row.DetailJson);
         AssertNoAlarmRow(s);
     }
 

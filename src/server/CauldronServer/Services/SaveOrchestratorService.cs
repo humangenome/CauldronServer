@@ -680,9 +680,11 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
 
     /// <summary>
     /// Restore a previously-taken snapshot by ID. Takes a pre-restore
-    /// snapshot first (so the operation is reversible), kills the game, wipes
-    /// SaveGames, extracts the target snapshot zip, then releases the gate
+    /// snapshot first (so the operation is reversible), kills the game,
+    /// unpacks the target snapshot zip beside SaveGames, renames the live
+    /// SaveGames aside and the unpacked one in, then releases the gate
     /// so the supervisor relaunches Witchspire with the restored world.
+    /// The replaced SaveGames is kept whole beside it; nothing of it is deleted.
     /// </summary>
     public async Task<bool> RestoreSnapshotAsync(string snapshotId, string requestedBy, CancellationToken ct = default,
         Action? noRoom = null)
@@ -823,6 +825,10 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
         // place. If anything fails before the rename, the live SaveGames is untouched and the operation is a no-op
         // rather than a corruption. Right before each folder is made, renamed or deleted, the Saved folder and the
         // folders involved are checked again: a link that appeared stops the restore there.
+        // The renamed-aside SaveGames is the replaced world, kept whole (Security's term, due 2026-11-27: "no automatic
+        // delete of anything an owner made"): SaveGames.old-<UTC time>-<4 hex> beside the restored SaveGames, named in
+        // the restore's audit row. Until then it was deleted once the game's Backups had moved out of it, and only the
+        // pre-restore backup zip held the world it replaced.
         try
         {
             var savedDir = SavedDir;
@@ -844,7 +850,9 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
             }
 
             var stagingDir = saveGamesDir + ".incoming-" + Guid.NewGuid().ToString("N").Substring(0, 8);
-            var prevDir = saveGamesDir + ".old-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            // dated, so an owner or staff can tell which restore replaced it; the 4 hex keep two in one second apart
+            var prevDir = saveGamesDir + ".old-" + DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'", System.Globalization.CultureInfo.InvariantCulture)
+                + "-" + Guid.NewGuid().ToString("N").Substring(0, 4);
 
             // The zip's world and sizes were checked in step 0, before the game was stopped.
 
@@ -891,20 +899,22 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
                         _log.LogWarning("The game's backups stay in the replaced saves at {Prev}: {Why}", prevDir, keepWhy);
                     else if (KeepGameBackups(prevDir, saveGamesDir, _log))
                     {
+                        // Nothing in the replaced saves is deleted. A link that appeared in them after the walk above
+                        // still raises the alarm row and the staff line: they are kept, and an owner could later reach
+                        // through it.
                         try
                         {
-                            CheckFolders("delete-old", prevDir);
+                            CheckFolders("keep-old", prevDir);
                             if (RestoreFolders.FirstLinkInside(prevDir) is string lastLink)
-                                RefuseLinkInReplacedSaves(lastLink, requestedBy, "delete-old",
+                                RefuseLinkInReplacedSaves(lastLink, requestedBy, "keep-old",
                                     "the restored world is in place; the replaced saves are kept whole beside it and nothing in them was deleted");
-                            else
-                                RestoreFolders.DeleteTree(prevDir);
                         }
                         catch (Exception ex)
                         {
-                            _log.LogWarning(ex, "The replaced saves were left at {Prev}", prevDir);
+                            _log.LogWarning(ex, "The replaced saves are kept at {Prev}; their last link check could not run", prevDir);
                         }
                     }
+                    _log.LogInformation("The replaced saves are kept whole at {Prev}; nothing of them was deleted", prevDir);
                 }
             }
             catch (Exception ex)
@@ -941,8 +951,10 @@ public sealed class SaveOrchestratorService : IHostedService, IDisposable
             }
 
             var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            // the kept replaced saves are named in the row (a name this restore built: letters, digits and - only)
+            var keptName = Directory.Exists(prevDir) ? $",\"replaced_saves_kept\":\"{Path.GetFileName(prevDir)}\"" : "";
             _db.Audit(requestedBy, auditAction, target: pre.SnapshotId,
-                detailJson: $"{{\"pre_snapshot\":\"{pre.SnapshotId}\",\"source\":\"{Path.GetFileName(zipPath)}\"}}",
+                detailJson: $"{{\"pre_snapshot\":\"{pre.SnapshotId}\",\"source\":\"{Path.GetFileName(zipPath)}\"{keptName}}}",
                 unixSeconds: nowUnix);
 
             // The FileSystemWatcher's directory handle was opened against

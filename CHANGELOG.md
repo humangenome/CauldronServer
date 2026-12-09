@@ -3,6 +3,11 @@
 All notable changes to CauldronServer are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.31] - 2026-12-09
+
+### Fixed
+- A restore keeps the world it replaced. It stays whole beside the restored world, in a folder named with the restore's date. Until now it was deleted once the restore finished.
+
 ## [0.1.30] - 2026-12-05
 
 ### Changed

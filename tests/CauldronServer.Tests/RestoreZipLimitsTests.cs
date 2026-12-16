@@ -381,7 +381,7 @@ public sealed class RestoreZipLimitsTests : IDisposable
     [Fact]
     public void The_free_space_check_measures_the_disk_a_linked_folder_points_to()
     {
-        // A server folder kept on a second drive is a link (C: to D:, 228723 on 11/15). The floor must measure the
+        // A server folder kept on a second drive is a link (C: to D:). The floor must measure the
         // drive the files really land on, not the drive the path is written on. Here "second-drive" stands in for
         // the second drive's mount and answers 111; anything else answers 999.
         var real = Path.Combine(_root, "second-drive");

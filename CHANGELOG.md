@@ -3,6 +3,11 @@
 All notable changes to CauldronServer are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.32] - 2026-12-21
+
+### Fixed
+- The live map shows player names as plain text only.
+
 ## [0.1.31] - 2026-12-09
 
 ### Fixed

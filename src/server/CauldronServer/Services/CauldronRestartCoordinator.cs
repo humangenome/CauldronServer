@@ -153,7 +153,7 @@ public sealed class CauldronRestartCoordinator
         // whitelist name but live under a DIFFERENT instance root — e.g.
         // customer-A's stale PID file points at a PID now owned by
         // customer-B's game process. Without this check we would kill the
-        // wrong customer's server (round 5 Codex finding).
+        // wrong customer's server.
         string? expectedRoot = null;
         try
         {

@@ -367,6 +367,8 @@ public sealed class CauldronHttpService : BackgroundService
                 res.StatusCode = 200;
                 res.ContentType = "text/html; charset=utf-8";
                 res.Headers["Cache-Control"] = "no-store";
+                res.Headers["Content-Security-Policy"] = MapSpa.ContentSecurityPolicy;
+                res.Headers["X-Content-Type-Options"] = "nosniff";
                 res.ContentLength64 = bytes.Length;
                 await res.OutputStream.WriteAsync(bytes, ct).ConfigureAwait(false);
                 res.OutputStream.Close();

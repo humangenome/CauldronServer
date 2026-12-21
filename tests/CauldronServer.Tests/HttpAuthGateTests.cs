@@ -15,6 +15,7 @@ namespace CauldronServer.Tests;
 /// The HTTP API decides who is asking from the headers, before it reads a body.
 /// Pure decisions first, then the real service on a loopback port.
 /// </summary>
+[Collection("SourceGuard")]
 public sealed class HttpAuthGateTests
 {
     private const long Now = 1_800_000_000;

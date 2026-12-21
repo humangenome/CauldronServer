@@ -9,6 +9,7 @@ namespace CauldronServer.Tests;
 // The RCON listener on the wire: the login, what an empty password means, and that a connection
 // which never logs in does not keep its slot. These run on loopback, which the per-address limits
 // never apply to (SourceGuardTests covers those rules).
+[Collection("SourceGuard")]
 public sealed class RconServerTests
 {
     [Fact]

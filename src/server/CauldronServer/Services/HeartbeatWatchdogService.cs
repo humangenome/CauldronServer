@@ -176,7 +176,7 @@ public sealed class HeartbeatWatchdogService : BackgroundService
     private void CheckServerPasswordReady()
     {
         // Steady-state under the Lua-only enforcement model is
-        // ServerPasswordConfigured=0 across the entire fleet. The native
+        // ServerPasswordConfigured=0 on every server. The native
         // ApproveLogin hook is intentionally disabled (plugin-config.json
         // always has an empty ServerPassword), so if the plugin EVER
         // reports Configured=1, something upstream is broken and we
